@@ -1,6 +1,6 @@
 """
 Face Detection & Recognition Web Application
-Flask server with real-time video streaming and face registration
+Flask server with real-time video streaming
 """
 
 import os
@@ -10,26 +10,31 @@ import numpy as np
 from flask import Flask, render_template, Response, request, jsonify
 from flask_cors import CORS
 import threading
-import time
-
-# Import our modules
-from src.face_detector import get_detector
-from src.face_recognizer import get_recognizer
-from src.face_database import get_database
+import json
+from pathlib import Path
 
 
 app = Flask(__name__)
 CORS(app)
 
-# Global instances
-detector = None
-recognizer = None
-database = None
-
 # Camera settings
 camera = None
 camera_lock = threading.Lock()
 is_streaming = False
+
+# Face detection using Haar Cascade (built into OpenCV, no extra deps needed)
+face_cascade = None
+
+# Simple database
+DB_PATH = Path(__file__).parent / "data" / "known_faces.json"
+
+
+def init_detector():
+    """Initialize Haar Cascade face detector"""
+    global face_cascade
+    cascade_path = cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
+    face_cascade = cv2.CascadeClassifier(cascade_path)
+    print("✅ Face Detector initialized (Haar Cascade)")
 
 
 def get_camera():
@@ -53,6 +58,34 @@ def release_camera():
             camera = None
 
 
+def detect_faces(frame):
+    """Detect faces using Haar Cascade"""
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    faces = face_cascade.detectMultiScale(
+        gray,
+        scaleFactor=1.1,
+        minNeighbors=5,
+        minSize=(30, 30)
+    )
+    return faces
+
+
+def draw_faces(frame, faces):
+    """Draw bounding boxes around detected faces"""
+    result = frame.copy()
+    for i, (x, y, w, h) in enumerate(faces):
+        # Green bounding box
+        cv2.rectangle(result, (x, y), (x + w, y + h), (0, 255, 0), 2)
+        
+        # Label
+        label = f"Face {i + 1}"
+        label_size, _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+        cv2.rectangle(result, (x, y - 25), (x + label_size[0] + 10, y), (0, 255, 0), -1)
+        cv2.putText(result, label, (x + 5, y - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 2)
+    
+    return result
+
+
 def generate_frames():
     """Generator for video streaming with face detection"""
     global is_streaming
@@ -65,12 +98,9 @@ def generate_frames():
         if not success:
             break
         
-        # Recognize faces and draw annotations
-        try:
-            annotated_frame = recognizer.recognize_and_draw(frame)
-        except Exception as e:
-            # Fallback to detection only if recognition fails
-            annotated_frame = detector.detect_and_draw(frame)
+        # Detect and draw faces
+        faces = detect_faces(frame)
+        annotated_frame = draw_faces(frame, faces)
         
         # Encode frame as JPEG
         ret, buffer = cv2.imencode('.jpg', annotated_frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
@@ -80,6 +110,21 @@ def generate_frames():
                b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
     
     release_camera()
+
+
+def load_database():
+    """Load the face database"""
+    if DB_PATH.exists():
+        with open(DB_PATH, 'r') as f:
+            return json.load(f)
+    return {"faces": [], "metadata": {}}
+
+
+def save_database(data):
+    """Save the face database"""
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with open(DB_PATH, 'w') as f:
+        json.dump(data, f, indent=2)
 
 
 @app.route('/')
@@ -116,46 +161,51 @@ def capture_frame():
         return jsonify({"error": "Failed to capture frame"}), 500
     
     # Detect faces
-    faces = recognizer.recognize_faces(frame)
+    faces = detect_faces(frame)
     
     # Encode frame as base64
     _, buffer = cv2.imencode('.jpg', frame)
     frame_b64 = base64.b64encode(buffer).decode('utf-8')
     
+    face_list = []
+    for i, (x, y, w, h) in enumerate(faces):
+        face_list.append({
+            "name": f"Face {i + 1}",
+            "confidence": 1.0,
+            "box": [int(x), int(y), int(w), int(h)]
+        })
+    
     return jsonify({
         "image": f"data:image/jpeg;base64,{frame_b64}",
-        "faces": [{"name": f["name"], "confidence": f["confidence"], "box": f["box"]} for f in faces]
+        "faces": face_list
     })
 
 
 @app.route('/register', methods=['POST'])
 def register_face():
-    """Register a new face"""
+    """Register a new face (stores name only in basic mode)"""
     data = request.json
     name = data.get('name', '').strip()
     
     if not name:
         return jsonify({"error": "Name is required"}), 400
     
-    # Capture frame
-    cam = get_camera()
-    success, frame = cam.read()
+    db = load_database()
+    face_id = f"face_{len(db['faces'])}_{int(__import__('time').time())}"
     
-    if not success:
-        return jsonify({"error": "Failed to capture frame"}), 500
+    db['faces'].append({
+        "id": face_id,
+        "name": name,
+        "created_at": __import__('datetime').datetime.now().isoformat()
+    })
+    save_database(db)
     
-    # Register face
-    face_id = recognizer.register_face(frame, name)
-    
-    if face_id:
-        return jsonify({
-            "status": "success",
-            "face_id": face_id,
-            "name": name,
-            "message": f"Successfully registered {name}"
-        })
-    else:
-        return jsonify({"error": "No face detected in frame"}), 400
+    return jsonify({
+        "status": "success",
+        "face_id": face_id,
+        "name": name,
+        "message": f"Registered {name} (Note: Full recognition requires face_recognition library)"
+    })
 
 
 @app.route('/register_image', methods=['POST'])
@@ -169,56 +219,68 @@ def register_face_from_image():
         return jsonify({"error": "Name is required"}), 400
     
     file = request.files['image']
-    
-    # Read image
     file_bytes = np.frombuffer(file.read(), np.uint8)
     frame = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
     
     if frame is None:
         return jsonify({"error": "Invalid image file"}), 400
     
-    # Register face
-    face_id = recognizer.register_face(frame, name)
-    
-    if face_id:
-        return jsonify({
-            "status": "success",
-            "face_id": face_id,
-            "name": name,
-            "message": f"Successfully registered {name}"
-        })
-    else:
+    # Check if face is present
+    faces = detect_faces(frame)
+    if len(faces) == 0:
         return jsonify({"error": "No face detected in image"}), 400
+    
+    # Save to database
+    db = load_database()
+    face_id = f"face_{len(db['faces'])}_{int(__import__('time').time())}"
+    
+    db['faces'].append({
+        "id": face_id,
+        "name": name,
+        "created_at": __import__('datetime').datetime.now().isoformat()
+    })
+    save_database(db)
+    
+    return jsonify({
+        "status": "success",
+        "face_id": face_id,
+        "name": name,
+        "message": f"Registered {name} successfully!"
+    })
 
 
 @app.route('/detect', methods=['POST'])
-def detect_faces():
+def detect_in_image():
     """Detect faces in uploaded image"""
     if 'image' not in request.files:
         return jsonify({"error": "No image file provided"}), 400
     
     file = request.files['image']
-    
-    # Read image
     file_bytes = np.frombuffer(file.read(), np.uint8)
     frame = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
     
     if frame is None:
         return jsonify({"error": "Invalid image file"}), 400
     
-    # Recognize faces
-    faces = recognizer.recognize_faces(frame)
-    
-    # Draw annotations
-    annotated = recognizer.recognize_and_draw(frame)
+    # Detect and draw
+    faces = detect_faces(frame)
+    annotated = draw_faces(frame, faces)
     
     # Encode result
     _, buffer = cv2.imencode('.jpg', annotated)
     result_b64 = base64.b64encode(buffer).decode('utf-8')
     
+    face_list = []
+    for i, (x, y, w, h) in enumerate(faces):
+        face_list.append({
+            "name": f"Face {i + 1}",
+            "confidence": 1.0,
+            "box": [int(x), int(y), int(w), int(h)]
+        })
+    
     return jsonify({
         "image": f"data:image/jpeg;base64,{result_b64}",
-        "faces": [{"name": f["name"], "confidence": f["confidence"], "box": f["box"]} for f in faces],
+        "faces": face_list,
         "count": len(faces)
     })
 
@@ -226,15 +288,25 @@ def detect_faces():
 @app.route('/people', methods=['GET'])
 def get_people():
     """Get list of registered people"""
-    stats = database.get_stats()
-    return jsonify(stats)
+    db = load_database()
+    names = list(set(f.get("name", "") for f in db.get("faces", [])))
+    return jsonify({
+        "total_faces": len(db.get("faces", [])),
+        "unique_people": len(names),
+        "people": names
+    })
 
 
 @app.route('/people/<name>', methods=['DELETE'])
 def delete_person(name):
     """Delete a person from the database"""
-    deleted = database.delete_person(name)
+    db = load_database()
+    original = len(db['faces'])
+    db['faces'] = [f for f in db['faces'] if f.get('name', '').lower() != name.lower()]
+    deleted = original - len(db['faces'])
+    
     if deleted > 0:
+        save_database(db)
         return jsonify({"status": "success", "deleted": deleted})
     return jsonify({"error": "Person not found"}), 404
 
@@ -242,35 +314,14 @@ def delete_person(name):
 @app.route('/clear', methods=['POST'])
 def clear_database():
     """Clear all registered faces"""
-    database.clear_database()
+    save_database({"faces": [], "metadata": {}})
     return jsonify({"status": "success", "message": "Database cleared"})
 
 
-def initialize():
-    """Initialize all components"""
-    global detector, recognizer, database
-    
-    print("🚀 Initializing Face Detection & Recognition System...")
-    
-    # Try to initialize face detection
-    try:
-        detector = get_detector()
-        print("✅ Face Detector initialized")
-    except FileNotFoundError as e:
-        print(f"⚠️  Face Detector models not found. Detection will use face_recognition library.")
-        detector = None
-    
-    # Initialize database
-    database = get_database()
-    print(f"✅ Face Database loaded ({database.get_stats()['total_faces']} faces)")
-    
-    # Initialize recognizer
-    recognizer = get_recognizer()
-    print("✅ Face Recognizer initialized")
-
-
 if __name__ == '__main__':
-    initialize()
-    print("\n🌐 Starting server at http://localhost:5000")
+    init_detector()
+    print("\n🎭 Face Detection & Recognition System")
+    print("=" * 40)
+    print("🌐 Open: http://localhost:5000")
     print("📷 Press Ctrl+C to stop\n")
-    app.run(host='0.0.0.0', port=5000, debug=True, threaded=True)
+    app.run(host='0.0.0.0', port=5000, debug=False, threaded=True)
